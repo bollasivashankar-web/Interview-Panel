@@ -39,6 +39,10 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
+        env:
+          VITE_API_URL: http://localhost:8000
+          VITE_SUPABASE_URL: https://mock.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_mock
       - run: npm audit --audit-level=high
 
   secrets:

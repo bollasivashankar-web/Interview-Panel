@@ -32,3 +32,18 @@ def test_production_configuration_fails_closed():
 def test_sensitive_routes_have_tighter_rate_limits():
     assert rate_policy("/api/v1/interviews/id/questions/generate") == ("ai-generation", 10)
     assert rate_policy("/api/v1/invitations") == ("invitations", 20)
+
+
+def test_configured_origins_match_browser_preflight_without_slashes():
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.testclient import TestClient
+
+    origins = ["https://app.example.com", "https://other.example.com"]
+    settings = production_settings(cors_origins=" https://app.example.com/, https://other.example.com/ ")
+    app = FastAPI()
+    app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins.split(","))
+    with TestClient(app) as browser:
+        for origin in origins:
+            response = browser.options("/", headers={"Origin": origin, "Access-Control-Request-Method": "GET"})
+            assert response.headers["access-control-allow-origin"] == origin

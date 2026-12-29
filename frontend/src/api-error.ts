@@ -11,3 +11,10 @@ export function apiErrorMessage(body: unknown): string {
   }
   return "Request failed. Please try again.";
 }
+
+export function errorMessage(error: unknown) {
+
+  return error instanceof Error ? error.message : "Request failed";
+
+}
+

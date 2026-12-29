@@ -8,6 +8,9 @@ import "./generated.css";
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 15_000, retry: 1 } } });
 
+// Keep drafts across in-app navigation until logout or a day of inactivity.
+queryClient.setQueryDefaults(["draft"], { gcTime: 86_400_000 });
+
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>

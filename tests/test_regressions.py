@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from backend.database import SessionLocal
-from backend.models import Assignment, Invitation
+from backend.models import Assignment, Attempt, Invitation
 from backend.services import accept_invitation, aware, now
 from test_workflow import auth, bootstrap, client, database, invite_and_accept  # noqa: F401
 
@@ -94,3 +94,44 @@ def test_blank_answers_and_invalid_reattempt_expiry_are_rejected(client):
     for expiry in [(now() - timedelta(days=1)).isoformat(), "2030-01-01T00:00:00"]:
         assert client.post(f"/api/v1/reattempts/{assignment['id']}", headers=headers,
                            json={"reason": "Technical issue during interview", "expires_at": expiry}).status_code == 422
+
+
+def test_question_text_is_normalized_before_validation_and_publication(client):
+    from backend.models import Question
+
+    owner, _, _, original = bootstrap(client, "owner", "owner@example.com", "Company")
+    base = "/api/v1/interviews/"
+    revision = client.post(base + original["id"] + "/revise", headers=owner).json()
+    url = base + revision["id"]
+    questions = url + "/questions"
+    existing = client.get(questions, headers=owner).json()[0]
+    edit = "/api/v1/questions/" + existing["id"]
+    for text in ["     ", "   ab   ", "\n\t  \u00a0   "]:
+        payload = {"text": text, "time_limit_seconds": 60}
+        assert client.post(questions, headers=owner, json={**payload, "position": 2}).status_code == 422
+        assert client.patch(edit, headers=owner, json=payload).status_code == 422
+        assert client.post(questions + "/import", headers=owner, json={"questions": [text]}).status_code == 422
+    updated = client.patch(edit, headers=owner, json={"text": "   Why   transactions?  ", "time_limit_seconds": 60})
+    assert updated.json()["text"] == "Why transactions?"
+    with SessionLocal() as db:
+        row = db.get(Question, existing["id"])
+        row.text = "     "
+        row.approved = True
+        db.commit()
+    assert client.post(url + "/publish", headers=owner).status_code == 409
+    assert client.patch(edit, headers=owner, json={"text": "Why transactions?", "time_limit_seconds": 60}).is_success
+    assert client.post(edit + "/approve", headers=owner).is_success
+    assert client.post(url + "/publish", headers=owner).is_success
+
+
+def test_legacy_blank_question_does_not_consume_attempt(client):
+    from backend.models import Question
+    owner, _, job, template = bootstrap(client, "owner", "owner@example.com", "Company")
+    _, assignment, candidate = invite_and_accept(client, owner, job, template)
+    with SessionLocal() as db:
+        db.scalar(select(Question)).text = ""
+        db.commit()
+    response = client.post(f"/api/v1/sessions/{assignment['id']}/attempts", headers=candidate)
+    assert response.status_code == 409
+    with SessionLocal() as db:
+        assert db.scalar(select(Attempt)) is None

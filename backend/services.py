@@ -7,6 +7,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.schemas import normalize_question
 from backend.models import (
     Assignment,
     Attempt,
@@ -55,7 +56,7 @@ def accept_invitation(db: Session, raw_token: str, user_id: str, email: str | No
     if invitation is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Invitation not found")
     candidate = db.scalar(select(Candidate).where(Candidate.id == invitation.candidate_id).with_for_update())
-    if invitation.revoked_at or invitation.accepted_at:
+    if invitation.revoked_at:
         raise HTTPException(status.HTTP_409_CONFLICT, "Invitation is no longer usable")
     if aware(invitation.expires_at) <= now():
         raise HTTPException(status.HTTP_410_GONE, "Invitation expired")
@@ -64,14 +65,20 @@ def accept_invitation(db: Session, raw_token: str, user_id: str, email: str | No
     if candidate.auth_user_id and candidate.auth_user_id != user_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "Candidate already linked")
 
-    invitation.accepted_at = now()
-    candidate.auth_user_id = user_id
     assignment = db.scalar(
         select(Assignment).where(
+            Assignment.company_id == invitation.company_id,
             Assignment.candidate_id == candidate.id,
             Assignment.template_id == invitation.template_id,
         )
     )
+    if invitation.accepted_at:
+        if candidate.auth_user_id != user_id or assignment is None:
+            raise HTTPException(409, "Invitation is no longer usable")
+        return assignment
+
+    invitation.accepted_at = now()
+    candidate.auth_user_id = user_id
     if assignment is None:
         assignment = Assignment(
             company_id=invitation.company_id,
@@ -90,6 +97,20 @@ def accept_invitation(db: Session, raw_token: str, user_id: str, email: str | No
         db.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "Invitation was accepted concurrently") from exc
     return assignment
+
+
+def approved_questions(template: InterviewTemplate) -> list[dict]:
+    try:
+        questions = [
+            {"id": q.id, "text": normalize_question(q.text), "position": q.position,
+             "time_limit_seconds": q.time_limit_seconds}
+            for q in sorted(template.questions, key=lambda item: item.position) if q.approved
+        ]
+    except ValueError as exc:
+        raise HTTPException(409, "Fix the invalid question before using this interview") from exc
+    if not questions:
+        raise HTTPException(409, "Approve at least one question")
+    return questions
 
 
 def start_attempt(db: Session, assignment: Assignment, template: InterviewTemplate, actor_id: str) -> Attempt:
@@ -125,13 +146,9 @@ def start_attempt(db: Session, assignment: Assignment, template: InterviewTempla
             raise HTTPException(status.HTTP_403_FORBIDDEN, "No authorized attempts remain")
         permission.used_at = now()
 
-    question_snapshot = [
-        {"id": q.id, "text": q.text, "position": q.position, "time_limit_seconds": q.time_limit_seconds}
-        for q in sorted(template.questions, key=lambda item: item.position)
-        if q.approved
-    ]
-    if not template.published or not question_snapshot:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Interview is not ready")
+    if not template.published:
+        raise HTTPException(409, "Interview is not ready")
+    question_snapshot = approved_questions(template)
     started = now()
     attempt = Attempt(
         assignment_id=assignment.id,
