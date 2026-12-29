@@ -168,7 +168,21 @@ def test_invitation_is_email_bound_and_single_use(client):
         json={"token": invitation["token"]},
         headers=auth("candidate-right", "right@example.com"),
     )
-    assert reused.status_code == 409
+    assert reused.status_code == 200
+    assert reused.json() == first.json()
+    for user, email, expected in [("other-user", "right@example.com", 409),
+                                  ("candidate-right", "wrong@example.com", 403)]:
+        retry = client.post("/api/v1/invitations/accept", json={"token": invitation["token"]},
+                            headers=auth(user, email))
+        assert retry.status_code == expected
+    from backend.models import Assignment, AuditLog
+    with SessionLocal() as db:
+        assert len(db.scalars(select(Assignment)).all()) == 1
+        assert len(db.scalars(select(AuditLog).where(AuditLog.action == "invitation.accept")).all()) == 1
+        db.get(Invitation, invitation["id"]).revoked_at = datetime.now(timezone.utc)
+        db.commit()
+    assert client.post("/api/v1/invitations/accept", json={"token": invitation["token"]},
+                       headers=auth("candidate-right", "right@example.com")).status_code == 409
 
 
 def test_expired_invitation_fails(client):
@@ -388,6 +402,7 @@ def test_published_interview_revision_preserves_assignments_and_is_editable(clie
     assert updated.status_code == 200, updated.text
     assert updated.json()["approved"] is False
     assert updated.json()["time_limit_seconds"] == 240
+    assert updated.json()["rubric"] == {}
     assert client.get(f"/api/v1/interviews/{interview['id']}/questions", headers=headers).json()[0]["text"] == original_questions[0]["text"]
 
     monkeypatch.setattr(
@@ -464,7 +479,7 @@ def test_pdf_questions_can_be_previewed_and_selected_for_import(client, monkeypa
     assert imported.status_code == 201, imported.text
     assert imported.json()[0]["text"] == extracted[1]
     assert imported.json()[0]["approved"] is True
-    assert imported.json()[0]["rubric"] == {"source": "pdf"}
+    assert imported.json()[0]["rubric"] == {}
 
     duplicate = client.post(
         f"/api/v1/interviews/{interview['id']}/questions/import",

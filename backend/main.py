@@ -1,10 +1,13 @@
+import asyncio
+from starlette.concurrency import run_in_threadpool
 import hashlib
 import logging
 import re
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
+from backend.auth import Principal, current_principal
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
@@ -39,7 +42,25 @@ async def rate_limited(request: Request) -> bool:
         return False
     group, limit = rate_policy(request.url.path)
     client = request.client.host if request.client else "unknown"
-    identity = hashlib.sha256(client.encode()).hexdigest()[:24]
+    path = request.url.path.rstrip("/")
+    if path == "/api/v1/sessions" or path.startswith("/api/v1/sessions/") or path == "/api/v1/invitations/accept":
+        group, limit = "candidate-ip", settings.candidate_ip_limit_per_minute
+    return await over_budget(group, client, limit)
+
+
+async def authenticated_budget(request: Request, principal: Principal = Depends(current_principal)):
+    if settings.app_env == "test":
+        return
+    group, limit = rate_policy(request.url.path)
+    try:
+        if await over_budget("user-" + group, principal.user_id, limit):
+            raise HTTPException(429, "Too many requests", headers={"Retry-After": "60"})
+    except RedisError as exc:
+        raise HTTPException(503, "Request protection unavailable") from exc
+
+
+async def over_budget(group: str, identity: str, limit: int) -> bool:
+    identity = hashlib.sha256(identity.encode()).hexdigest()[:24]
     key = f"rate:{group}:{identity}"
     try:
         count = await redis.eval(
@@ -78,7 +99,8 @@ def apply_security_headers(response, request_id: str, api_request: bool, path: s
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
+    app.state.candidate_slots = asyncio.Semaphore(10)
     if get_settings().app_env == "test":
         Base.metadata.create_all(engine)
     yield
@@ -93,13 +115,6 @@ async def safe_validation_error(request: Request, exc: RequestValidationError):
         {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
         for error in exc.errors()
     ]})
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[origin.strip() for origin in get_settings().cors_origins.split(",")],
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
-)
 
 
 @app.middleware("http")
@@ -157,16 +172,46 @@ async def security_controls(request: Request, call_next):
     return apply_security_headers(response, request_id, api_request, request.url.path)
 
 
+# Register last so CORS handles preflights and wraps early errors from security_controls.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in get_settings().cors_origins.split(",")],
+    allow_credentials=False,
+    expose_headers=["Retry-After", "X-Request-ID"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
 @app.get("/ready")
-def ready():
-    with engine.connect() as connection:
-        connection.exec_driver_sql("SELECT 1")
+async def ready():
+    if settings.app_env == "production":
+        try:
+            await asyncio.wait_for(redis.ping(), timeout=2)
+        except (RedisError, TimeoutError):
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+    await run_in_threadpool(check_database)
     return {"status": "ready"}
 
 
-app.include_router(router)
+def check_database():
+    with engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+
+
+async def candidate_capacity(request: Request):
+    # Queue bursts asynchronously. Leave workers and DB connections free for
+    # response serialization, session cleanup and recruiter traffic.
+    if request.url.path.startswith("/api/v1/sessions") or request.url.path == "/api/v1/invitations/accept":
+        async with request.app.state.candidate_slots:
+            yield
+    else:
+        yield
+
+
+app.include_router(router, dependencies=[Depends(authenticated_budget), Depends(candidate_capacity)])

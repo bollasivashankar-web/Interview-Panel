@@ -1,10 +1,10 @@
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
+import json
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
-from starlette.concurrency import run_in_threadpool
 
 from backend.auth import CompanyContext, Principal, company_context, current_principal, require_roles
 from backend.config import get_settings
@@ -56,7 +56,7 @@ from backend.schemas import (
     TemplateRead,
 )
 from backend.providers import OpenRouterEvaluationProvider, OpenRouterQuestionProvider, ProviderError, get_email_provider
-from backend.services import accept_invitation, audit, aware, create_invitation_token, now, start_attempt
+from backend.services import accept_invitation, approved_questions, audit, aware, create_invitation_token, now, start_attempt
 
 
 router = APIRouter(prefix="/api/v1")
@@ -79,7 +79,9 @@ def result_summary(row, answered_count: int) -> InterviewResultRead:
     effective_status = attempt.status.value
     if attempt.status == AttemptStatus.active and aware(attempt.deadline_at) <= now():
         effective_status = AttemptStatus.expired.value
+    settings = get_settings()
     return InterviewResultRead(
+        evaluation_enabled=settings.app_env != "production" or settings.enable_ai_evaluation,
         id=attempt.id, candidate_name=candidate.name, candidate_email=candidate.email,
         job_title=job.title, interview_name=template.name, attempt_number=attempt.attempt_number,
         status=effective_status, started_at=aware(attempt.started_at),
@@ -122,6 +124,22 @@ def get_result(attempt_id: str, context: CompanyContext = Depends(manager), db: 
     )
 
 
+def evaluation_batches(inputs):
+    batch = []
+    size = 0
+    for item in inputs:
+        length = len(json.dumps(item, ensure_ascii=False).encode())
+        if length > 200_000:
+            raise ProviderError("One answer exceeds the evaluation request budget")
+        if batch and (size + length > 200_000 or len(batch) >= 10):
+            yield batch
+            batch, size = [], 0
+        batch.append(item)
+        size += length
+    if batch:
+        yield batch
+
+
 @router.post("/results/{attempt_id}/evaluate", response_model=InterviewResultDetail)
 def evaluate_result(attempt_id: str, context: CompanyContext = Depends(manager), db: Session = Depends(get_db)):
     row = db.execute(result_query(context.company_id).where(Attempt.id == attempt_id)).first()
@@ -130,6 +148,9 @@ def evaluate_result(attempt_id: str, context: CompanyContext = Depends(manager),
     attempt = row[0]
     if attempt.evaluation is not None:
         return get_result(attempt_id, context, db)
+    settings = get_settings()
+    if settings.app_env == "production" and not settings.enable_ai_evaluation:
+        raise HTTPException(403, "AI evaluation is disabled")
     if attempt.status != AttemptStatus.completed and not (
         attempt.status in {AttemptStatus.active, AttemptStatus.expired} and aware(attempt.deadline_at) <= now()
     ):
@@ -139,24 +160,52 @@ def evaluate_result(attempt_id: str, context: CompanyContext = Depends(manager),
         raise HTTPException(status.HTTP_409_CONFLICT, "This attempt has no questions to evaluate")
     answers = {answer.question_id: answer.transcript for answer in db.scalars(select(Answer).where(Answer.attempt_id == attempt_id))}
     rubrics = {question.id: question.rubric for question in db.scalars(select(Question).where(Question.template_id == row[2].id))}
+    # Older PDF imports stored the source marker in place of grading criteria.
+    rubrics = {key: {} if value == {"source": "pdf"} else value for key, value in rubrics.items()}
     inputs = [{"question_id": q["id"], "question": q["text"], "rubric": rubrics.get(q["id"], {}), "transcript": answers[q["id"]]}
               for q in questions if answers.get(q["id"], "").strip()]
     model = get_settings().openrouter_model
-    # Release the database connection before waiting on the external AI provider.
+    claim = now()
+    target = update(Attempt).where(Attempt.id == attempt_id, Attempt.evaluation.is_(None)).execution_options(synchronize_session=False)
+    acquired = db.execute(target.where(or_(Attempt.evaluation_claim.is_(None),
+        Attempt.evaluation_claim < claim - timedelta(minutes=5))).values(evaluation_claim=claim)
+        .returning(Attempt.evaluation_progress)).first()
     db.commit()
+    if acquired is None:
+        raise HTTPException(409, "Evaluation already started. Refresh results.")
+    progress = acquired[0] or {}
+    scored = dict(progress.get("scores", {})) if progress.get("model") == model else {}
     try:
-        batch = OpenRouterEvaluationProvider().evaluate(inputs) if inputs else None
-    except ProviderError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-    scored = {item.question_id: item.model_dump() for item in batch.evaluations} if batch else {}
+        pending = [item for item in inputs if item["question_id"] not in scored]
+        for group in evaluation_batches(pending):
+            batch = OpenRouterEvaluationProvider().evaluate(group)
+            scored.update({item.question_id: item.model_dump() for item in batch.evaluations})
+            renewed = now()
+            result = db.execute(target.where(Attempt.evaluation_claim == claim).values(
+                evaluation_claim=renewed, evaluation_progress={"model": model, "scores": scored}))
+            db.commit()
+            if not result.rowcount:
+                raise HTTPException(409, "Evaluation claim expired")
+            claim = renewed
+        if set(scored) != {item["question_id"] for item in inputs}:
+            raise ProviderError("Incomplete evaluation")
+    except Exception as exc:
+        db.rollback()
+        db.execute(target.where(Attempt.evaluation_claim == claim).values(evaluation_claim=None))
+        db.commit()
+        if isinstance(exc, ProviderError):
+            raise HTTPException(502, str(exc)) from exc
+        raise
     evaluations = [scored.get(q["id"], {"question_id": q["id"], "score": 0.0, "feedback": "No answer was submitted for this question."}) for q in questions]
     evaluation = {"evaluations": evaluations,
                   "average_score": round(sum(item["score"] for item in evaluations) / len(questions), 2),
                   "evaluated_at": now().isoformat(), "model": model, "version": 1}
     # Preserve the first saved evaluation if two requests finish concurrently.
-    saved = db.execute(update(Attempt).where(Attempt.id == attempt_id, Attempt.evaluation.is_(None)).values(evaluation=evaluation))
-    if saved.rowcount:
-        audit(db, context.company_id, context.principal.user_id, "attempt.evaluate", db.get(Attempt, attempt_id))
+    saved = db.execute(target.where(Attempt.evaluation_claim == claim).values(evaluation=evaluation, evaluation_claim=None, evaluation_progress=None))
+    if not saved.rowcount:
+        db.rollback()
+        raise HTTPException(409, "Evaluation claim expired")
+    audit(db, context.company_id, context.principal.user_id, "attempt.evaluate", db.get(Attempt, attempt_id))
     db.commit()
     db.expire_all()
     return get_result(attempt_id, context, db)
@@ -301,7 +350,7 @@ def add_question(template_id: str, body: QuestionCreate, context: CompanyContext
 
 
 @router.post("/interviews/{template_id}/questions/extract-pdf", response_model=PdfQuestionExtraction)
-async def extract_questions_from_pdf(
+def extract_questions_from_pdf(
     template_id: str,
     file: UploadFile = File(...),
     context: CompanyContext = Depends(manager),
@@ -312,10 +361,11 @@ async def extract_questions_from_pdf(
         raise HTTPException(status.HTTP_409_CONFLICT, "Published interviews are immutable")
     if file.content_type not in {"application/pdf", "application/octet-stream"}:
         raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "Upload a PDF file")
-    data = await file.read(MAX_PDF_BYTES + 1)
-    await file.close()
+    db.commit()
+    data = file.file.read(MAX_PDF_BYTES + 1)
+    file.file.close()
     try:
-        return PdfQuestionExtraction(questions=await run_in_threadpool(process_pdf, data))
+        return PdfQuestionExtraction(questions=process_pdf(data))
     except PdfBusyError as exc:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, str(exc), headers={"Retry-After": "5"}) from exc
     except PdfQuestionError as exc:
@@ -347,7 +397,7 @@ def import_questions(
             position=next_position + offset,
             time_limit_seconds=body.time_limit_seconds,
             approved=True,
-            rubric={"source": "pdf"},
+            rubric={},
         )
         db.add(question)
         db.flush()
@@ -372,6 +422,7 @@ def generate_questions(
     if template.published:
         raise HTTPException(status.HTTP_409_CONFLICT, "Published interviews are immutable")
     job = db.scalar(select(Job).where(Job.id == template.job_id, Job.company_id == context.company_id))
+    db.commit()  # Session uses expire_on_commit=False. Recheck under lock after generation.
     try:
         batch = OpenRouterQuestionProvider().generate(
             job_title=job.title,
@@ -463,7 +514,9 @@ def update_question(
     if template.published:
         raise HTTPException(status.HTTP_409_CONFLICT, "Published interviews are immutable")
     db.refresh(question)
-    question.text = " ".join(body.text.split())
+    if body.text != question.text:
+        question.rubric = {}
+    question.text = body.text
     question.time_limit_seconds = body.time_limit_seconds
     question.approved = False
     audit(db, context.company_id, context.principal.user_id, "question.update", question)
@@ -515,8 +568,7 @@ def set_all_question_approvals(
 @router.post("/interviews/{template_id}/publish", response_model=TemplateRead)
 def publish_template(template_id: str, context: CompanyContext = Depends(manager), db: Session = Depends(get_db)):
     template = tenant_template(db, template_id, context.company_id, lock=True)
-    if not any(question.approved for question in template.questions):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Approve at least one question")
+    approved_questions(template)
     template.published = True
     audit(db, context.company_id, context.principal.user_id, "interview.publish", template)
     db.commit()
@@ -528,6 +580,7 @@ def create_invitation(body: InvitationCreate, context: CompanyContext = Depends(
     template = tenant_template(db, body.template_id, context.company_id)
     if template.job_id != body.job_id or not template.published:
         raise HTTPException(status.HTTP_409_CONFLICT, "Published interview and job must match")
+    approved_questions(template)
     normalized_email = str(body.email).casefold()
     candidate = db.scalar(select(Candidate).where(Candidate.company_id == context.company_id, Candidate.email == normalized_email))
     if candidate is None:
@@ -638,15 +691,40 @@ def candidate_assignment(db: Session, assignment_id: str, user_id: str) -> tuple
 
 
 @router.get("/sessions", response_model=list[AssignmentRead])
-def candidate_sessions(principal: Principal = Depends(current_principal), db: Session = Depends(get_db)):
-    return db.scalars(select(Assignment).join(Candidate).where(Candidate.auth_user_id == principal.user_id)).all()
+def candidate_sessions(principal: Principal = Depends(current_principal), db: Session = Depends(get_db),
+                       offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=100)):
+    in_progress = select(Attempt.id).where(
+        Attempt.assignment_id == Assignment.id, Attempt.status == AttemptStatus.active, Attempt.deadline_at > now()
+    ).exists()
+    return db.scalars(select(Assignment).join(Candidate).where(Candidate.auth_user_id == principal.user_id)
+                      .order_by(in_progress.desc(), Assignment.available_until.desc(), Assignment.id)
+                      .offset(offset).limit(limit)).all()
 
 
 def candidate_attempt_read(db: Session, attempt: Attempt) -> CandidateAttemptRead:
-    answered_question_ids = list(db.scalars(select(Answer.question_id).where(Answer.attempt_id == attempt.id)))
+    submitted = dict(db.execute(select(Answer.question_id, Answer.submitted_at)
+                                .where(Answer.attempt_id == attempt.id)).all())
+    current = now()
+    cursor = aware(attempt.started_at)
+    timed_out = []
+    deadline = None
+    for question in attempt.configuration_snapshot["questions"]:
+        key = question["id"]
+        if key in submitted:
+            cursor = aware(submitted[key])
+            continue
+        cursor = min(aware(attempt.deadline_at), cursor + timedelta(seconds=question["time_limit_seconds"]))
+        if cursor > current:
+            deadline = cursor
+            break
+        timed_out.append(key)
+    snapshot = AttemptRead.model_validate(attempt)
+    snapshot.started_at = aware(attempt.started_at)
+    snapshot.deadline_at = aware(attempt.deadline_at)
     return CandidateAttemptRead(
-        **AttemptRead.model_validate(attempt).model_dump(),
-        answered_question_ids=answered_question_ids,
+        **snapshot.model_dump(),
+        answered_question_ids=list(submitted), timed_out_ids=timed_out,
+        question_deadline=deadline, server_time=current,
     )
 
 
@@ -673,6 +751,11 @@ def candidate_attempt(db: Session, attempt_id: str, user_id: str) -> Attempt:
     return attempt
 
 
+@router.get("/sessions/{attempt_id}/progress", response_model=CandidateAttemptRead)
+def attempt_progress(attempt_id: str, principal: Principal = Depends(current_principal), db: Session = Depends(get_db)):
+    return candidate_attempt_read(db, candidate_attempt(db, attempt_id, principal.user_id))
+
+
 @router.post("/sessions/{attempt_id}/answers", status_code=201)
 def submit_answer(attempt_id: str, body: AnswerCreate, principal: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     attempt = candidate_attempt(db, attempt_id, principal.user_id)
@@ -681,7 +764,12 @@ def submit_answer(attempt_id: str, body: AnswerCreate, principal: Principal = De
     allowed_ids = {item["id"] for item in attempt.configuration_snapshot["questions"]}
     if body.question_id not in allowed_ids:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Question not in this attempt")
-    answer = Answer(attempt_id=attempt.id, **body.model_dump())
+    progress = candidate_attempt_read(db, attempt)
+    done = set(progress.answered_question_ids + progress.timed_out_ids)
+    active_id = next((q["id"] for q in attempt.configuration_snapshot["questions"] if q["id"] not in done), None)
+    if body.question_id != active_id:
+        raise HTTPException(409, "This question is no longer open or is out of order")
+    answer = Answer(attempt_id=attempt.id, submitted_at=progress.server_time, **body.model_dump())
     db.add(answer)
     try:
         db.flush()
@@ -691,17 +779,19 @@ def submit_answer(attempt_id: str, body: AnswerCreate, principal: Principal = De
     assignment = db.get(Assignment, attempt.assignment_id)
     audit(db, assignment.company_id, principal.user_id, "answer.submit", answer)
     db.commit()
-    return {"id": answer.id, "submitted_at": answer.submitted_at}
+    return {"id": answer.id, "submitted_at": answer.submitted_at, "progress": candidate_attempt_read(db, attempt)}
 
 
 @router.post("/sessions/{attempt_id}/complete", response_model=AttemptRead)
 def complete_attempt(attempt_id: str, principal: Principal = Depends(current_principal), db: Session = Depends(get_db)):
     attempt = candidate_attempt(db, attempt_id, principal.user_id)
+    if attempt.status == AttemptStatus.completed:
+        return attempt
     if attempt.status != AttemptStatus.active:
         raise HTTPException(status.HTTP_409_CONFLICT, "Attempt is not active")
     required_ids = {item["id"] for item in attempt.configuration_snapshot["questions"]}
-    answered_ids = set(db.scalars(select(Answer.question_id).where(Answer.attempt_id == attempt.id)))
-    if required_ids - answered_ids:
+    progress = candidate_attempt_read(db, attempt)
+    if required_ids - set(progress.answered_question_ids + progress.timed_out_ids):
         raise HTTPException(status.HTTP_409_CONFLICT, "Answer every question before completing the interview")
     attempt.status = AttemptStatus.completed
     attempt.completed_at = now()

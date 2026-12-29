@@ -7,14 +7,14 @@ const assert = require('node:assert/strict');
 
 (async () => {
   const base = process.env.CANDIDATE_TEST_URL || 'http://localhost:5173';
-  const env = fs.readFileSync(path.join(__dirname, '../frontend/.env'), 'utf8');
-  const authUrl = env.match(/^VITE_SUPABASE_URL\s*=\s*["']?([^\s"']+)/m)?.[1];
+  const env = process.env.VITE_SUPABASE_URL ? '' : fs.readFileSync(path.join(__dirname, '../frontend/.env'), 'utf8');
+  const authUrl = process.env.VITE_SUPABASE_URL || env.match(/^VITE_SUPABASE_URL\s*=\s*["']?([^\s"']+)/m)?.[1];
   assert.ok(authUrl, 'Frontend Supabase URL must be configured');
   const storageKey = `sb-${new URL(authUrl).hostname.split('.')[0]}-auth-token`;
   const expires = Math.floor(Date.now() / 1000) + 3600;
   const payload = Buffer.from(JSON.stringify({ sub: 'browser-candidate', exp: expires, aud: 'authenticated' })).toString('base64url');
   const session = { access_token: `eyJhbGciOiJIUzI1NiJ9.${payload}.test`, refresh_token: 'browser-test', expires_at: expires, expires_in: 3600, token_type: 'bearer', user: { id: 'browser-candidate', email: 'candidate@example.com', aud: 'authenticated', app_metadata: {}, user_metadata: {}, created_at: new Date().toISOString() } };
-  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || 'msedge', headless: true, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
+  const browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined, headless: true, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   const context = await browser.newContext({ permissions: ['camera', 'microphone'] });
   try {
     await context.addInitScript(({ key, value }) => localStorage.setItem(key, JSON.stringify(value)), { key: storageKey, value: session });

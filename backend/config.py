@@ -21,6 +21,7 @@ def default_app_env() -> str:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, extra="ignore", hide_input_in_errors=True)
 
+    enable_ai_evaluation: bool = False
     app_env: Literal["development", "test", "production"] = Field(default_factory=default_app_env)
     database_url: str = "sqlite:///./interview_platform.db"
     supabase_url: str = ""
@@ -41,7 +42,20 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     max_request_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
     max_pdf_request_bytes: int = Field(default=5_500_000, ge=1024, le=6_291_456)
+    candidate_ip_limit_per_minute: int = Field(default=3000, ge=1)
     rate_limit_per_minute: int = Field(default=120, ge=1, le=10000)
+
+    @field_validator("cors_origins")
+    @classmethod
+    def normalize_origins(cls, value: str) -> str:
+        return ",".join(origin.strip().rstrip("/") for origin in value.split(","))
+
+    @field_validator("database_url")
+    @classmethod
+    def use_psycopg3(cls, value: str) -> str:
+        if value.startswith("postgresql://"):
+            return "postgresql+psycopg://" + value.removeprefix("postgresql://")
+        return value
 
     @field_validator("supabase_publishable_key")
     @classmethod

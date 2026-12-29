@@ -1,4 +1,6 @@
-# Liquid Glass UI implementation
+# Liquid Glass UI implementation (historical)
+
+The scorecard redesign supersedes these visual styles. Navigation and theme controls retain their original component names.
 
 Implemented an iOS-inspired glass visual system across the existing InterviewOS login, invitation, company workspace/results, and candidate screens. Existing authentication, invitations, interviews, and scoring workflows remain in place. This UI change adds no application dependencies and makes no backend changes.
 

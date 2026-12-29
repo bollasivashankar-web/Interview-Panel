@@ -8,7 +8,7 @@ from backend.database import Base
 from backend import models  # noqa: F401
 
 config = context.config
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+config.set_main_option("sqlalchemy.url", get_settings().database_url.replace("%", "%%"))
 if config.config_file_name:
     fileConfig(config.config_file_name)
 target_metadata = Base.metadata
@@ -25,6 +25,9 @@ def run_migrations_online():
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
+            if connection.dialect.name == "postgresql":
+                # Serialize releases before Alembic reads or creates its version table.
+                connection.exec_driver_sql("SELECT pg_advisory_xact_lock(731042, 1)")
             context.run_migrations()
 
 

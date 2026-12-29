@@ -162,3 +162,59 @@ def test_invalid_pdf_is_rejected(data):
     from backend.pdf_questions import PdfQuestionError, extract_pdf_questions
     with pytest.raises(PdfQuestionError):
         extract_pdf_questions(data)
+
+
+def test_database_url_preserves_encoded_password():
+    from backend.config import Settings
+    from sqlalchemy.engine import make_url
+    settings = Settings(database_url="postgresql://user:p%40ss@localhost/db")
+    url = make_url(settings.database_url)
+    assert url.drivername == "postgresql+psycopg"
+    assert url.password == "p@ss"
+
+
+def test_shared_ip_keeps_separate_user_budgets(client, monkeypatch):
+    from backend import main
+    counts = {}
+
+    async def increment(script, n, key, ttl):
+        counts[key] = counts.get(key, 0) + 1
+        return counts[key]
+
+    monkeypatch.setattr(main.settings, "app_env", "development")
+    monkeypatch.setattr(main.settings, "rate_limit_per_minute", 1)
+    monkeypatch.setattr(main.settings, "candidate_ip_limit_per_minute", 3)
+    monkeypatch.setattr(main.redis, "eval", increment)
+    for user, expected in [("a", 200), ("a", 429), ("b", 200), ("c", 429)]:
+        response = client.get("/api/v1/sessions", headers=auth(user, user + "@example.com"))
+        assert response.status_code == expected
+
+
+def test_cors_preflight_and_early_errors(client, monkeypatch):
+    from backend import main
+    calls = []
+
+    async def over_limit(*args):
+        calls.append(args[2])
+        return 3001
+
+    monkeypatch.setattr(main.settings, "app_env", "production")
+    monkeypatch.setattr(main.redis, "eval", over_limit)
+    origin = main.settings.cors_origins.split(",")[0].strip()
+    path = "/api/v1/invitations"
+    preflight = client.options(path, headers={
+        "Origin": origin, "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type",
+    })
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == origin
+    assert not calls
+    response = client.post(path, headers={"Origin": origin})
+    assert response.status_code == 429 and len(calls) == 1
+    assert response.headers["access-control-allow-origin"] == origin
+    assert "retry-after" in response.headers["access-control-expose-headers"].lower()
+    assert response.headers["retry-after"] == "60"
+    denied = client.post(path, headers={"Origin": "https://unlisted.invalid"})
+    assert "access-control-allow-origin" not in denied.headers
+    assert client.options(path).status_code == 429
+    assert len(calls) == 3

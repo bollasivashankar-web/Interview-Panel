@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, field_validator
 
 
 class StrictModel(BaseModel):
@@ -53,8 +53,20 @@ class JobRead(ORMModel):
     required_skills: list[str]
 
 
+def normalize_question(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Question must be text")
+    text = " ".join(value.split())
+    if not 5 <= len(text) <= 5000:
+        raise ValueError("Each question must contain 5 to 5000 characters")
+    return text
+
+
+QuestionText = Annotated[str, Field(min_length=5, max_length=5000), BeforeValidator(normalize_question)]
+
+
 class QuestionCreate(StrictModel):
-    text: str = Field(min_length=5, max_length=5000)
+    text: QuestionText
     position: int = Field(ge=1, le=200)
     time_limit_seconds: int = Field(ge=30, le=3600)
     rubric: dict = Field(default_factory=dict)
@@ -71,7 +83,7 @@ class QuestionRead(ORMModel):
 
 
 class QuestionUpdate(StrictModel):
-    text: str = Field(min_length=5, max_length=5000)
+    text: QuestionText
     time_limit_seconds: int = Field(ge=30, le=3600)
 
 
@@ -85,18 +97,15 @@ class QuestionBulkApprovalRequest(StrictModel):
 
 
 class QuestionImportRequest(StrictModel):
-    questions: list[str] = Field(min_length=1, max_length=200)
+    questions: list[QuestionText] = Field(min_length=1, max_length=200)
     time_limit_seconds: int = Field(default=180, ge=30, le=3600)
 
     @field_validator("questions")
     @classmethod
     def clean_questions(cls, value: list[str]) -> list[str]:
-        cleaned = [" ".join(question.split()) for question in value]
-        if any(len(question) < 5 or len(question) > 5_000 for question in cleaned):
-            raise ValueError("Each question must contain 5 to 5000 characters")
-        if len(set(map(str.casefold, cleaned))) != len(cleaned):
+        if len(set(map(str.casefold, value))) != len(value):
             raise ValueError("questions must be unique")
-        return cleaned
+        return value
 
 
 class PdfQuestionExtraction(StrictModel):
@@ -110,7 +119,7 @@ class GeneratedCriterion(StrictModel):
 
 
 class GeneratedQuestion(StrictModel):
-    text: str = Field(min_length=10, max_length=5000)
+    text: Annotated[str, Field(min_length=10, max_length=5000), BeforeValidator(normalize_question)]
     difficulty: Literal["easy", "medium", "hard"]
     competency: str = Field(min_length=2, max_length=160)
     time_limit_seconds: int = Field(ge=30, le=3600)
@@ -199,9 +208,13 @@ class AttemptRead(ORMModel):
 
 class CandidateAttemptRead(AttemptRead):
     answered_question_ids: list[str]
+    timed_out_ids: list[str]
+    question_deadline: datetime | None
+    server_time: datetime
 
 
 class InterviewResultRead(StrictModel):
+    evaluation_enabled: bool
     id: str
     candidate_name: str | None
     candidate_email: str

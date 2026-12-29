@@ -13,6 +13,7 @@ services:
       timeout: 3s
       retries: 10
   qdrant:
+    profiles: ["retrieval"]
     image: qdrant/qdrant:v1.12.6
     ports: ["127.0.0.1:${QDRANT_HTTP_PORT:-6335}:6333"]
     volumes: ["qdrant_data:/qdrant/storage"]
@@ -21,18 +22,29 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     ports: ["127.0.0.1:6379:6379"]
     volumes: ["redis_data:/data"]
-  api:
-    build:
+  migrate:
+    build: &api-build
       context: .
       dockerfile: backend/Dockerfile
     env_file: .env
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/interview_platform
+    environment: &api-env
+      DATABASE_URL: postgresql+psycopg://postgres@postgres:5432/interview_platform
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       REDIS_URL: redis://redis:6379/0
-    ports: ["127.0.0.1:8000:8000"]
+    command: ["python", "-m", "alembic", "upgrade", "head"]
     depends_on:
       postgres:
         condition: service_healthy
+  api:
+    build: *api-build
+    env_file: .env
+    environment: *api-env
+    ports: ["127.0.0.1:${API_HOST_PORT:-8000}:8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_started
 

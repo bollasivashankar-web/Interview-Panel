@@ -9,3 +9,15 @@ export function assertPublicSupabaseKey(value: string) {
     if (role !== "anon") throw new Error("Only a public anonymous legacy Supabase key can be used in the frontend.");
   }
 }
+
+export function assertEndpoint(key: string, value: string) {
+  const url = new URL(value);
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
+    throw new Error(key + " requires HTTPS outside loopback");
+  }
+}
+
+export function apiBaseUrl(value: string) {
+  return value.trim().replace(/\/+$/, "");
+}

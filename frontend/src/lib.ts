@@ -1,5 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
-import { assertPublicSupabaseKey } from "./public-config";
+import { apiBaseUrl, assertPublicSupabaseKey } from "./public-config";
 import { apiErrorMessage } from "./api-error";
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
@@ -11,9 +11,15 @@ if (!supabaseUrl || !supabaseKey) {
 
 assertPublicSupabaseKey(supabaseKey);
 export const supabase = createClient(supabaseUrl, supabaseKey);
-const apiUrl = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
+const apiUrl = apiBaseUrl(import.meta.env.VITE_API_URL ?? "http://localhost:8000");
 const e2eAccessToken = import.meta.env.DEV ? import.meta.env.VITE_E2E_ACCESS_TOKEN : undefined;
 export const hasE2ESession = Boolean(e2eAccessToken);
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const { data } = await supabase.auth.getSession();
@@ -29,7 +35,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(apiErrorMessage(body));
+    throw new ApiError(response.status, apiErrorMessage(body));
   }
   return response.json();
 }

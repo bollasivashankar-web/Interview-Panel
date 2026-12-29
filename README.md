@@ -48,7 +48,7 @@ General shells use `source .venv/bin/activate`; the remaining commands are ident
 
 Enable email/password sign-in and email verification in Supabase Auth. Copy the project URL and publishable key into both `.env` and `frontend/.env`. The backend validates access tokens with Supabase Auth, so no JWT secret or service-role key is required. In **Authentication → URL Configuration**, add `http://localhost:5173/invite` to the redirect allow-list. For production, also add `https://your-frontend-domain.com/invite` and set the Site URL to the deployed frontend origin.
 
-A first-time candidate clicks the private invitation link, chooses **Create candidate account**, enters the same email address that received the invitation, and confirms the Supabase email. Returning to `/invite` accepts the invitation and opens `/candidate`. A returning candidate can use **Candidate portal** on the sign-in page. The invitation token stays private in the URL fragment and is retained until the API confirms acceptance; expired, reused, or wrong-email links remain rejected by the backend.
+A first-time candidate clicks the private invitation link, chooses **Create candidate account**, enters the same email address that received the invitation, and confirms the Supabase email. Returning to `/invite` accepts the invitation and opens `/candidate`. A returning candidate can use **Candidate portal** on the sign-in page. The invitation token stays private in the URL fragment and is retained until the API confirms acceptance; expired, revoked, or wrong-account links remain rejected by the backend. If confirmation is lost, the same verified account can recover its existing assignment without extending the deadline or consuming the invitation again.
 
 The first signed-in company user opens `/company` and creates a company. The company portal supports job creation, interview creation, OpenRouter question generation, human approval, publication, and candidate invitations. With `EMAIL_DELIVERY_MODE=console`, the invitation endpoint returns a development token. With `EMAIL_DELIVERY_MODE=resend`, it sends the private invitation link and never returns the token.
 
@@ -103,9 +103,31 @@ npm run build
 npm audit --audit-level=high
 ```
 
+For three local Compose replicas set `API_HOST_PORT=8000-8002` in `.env` and run `docker compose up -d --scale api=3 api`. Each replica gets a distinct loopback port after the migration job succeeds.
+
 The API is at `http://localhost:8000`, OpenAPI at `/docs`, health at `/health`, and readiness at `/ready`.
 
 ## Production notes
 
-Build the API image from `backend/Dockerfile` and the static client from `frontend/Dockerfile`. Production startup fails closed unless PostgreSQL, Supabase, Resend with a verified sender, HTTPS public URLs, explicit CORS, OpenRouter, and a non-local Redis service are configured. Run migrations as a controlled release step and keep PostgreSQL/Qdrant/Redis on private networks. Staging must use separate projects and credentials. Do not enable candidate media, AI evaluation, or monitoring until the remaining consent, retention, provider, and review controls in the security review are implemented.
+Build the API image from `backend/Dockerfile` and the static client from `frontend/Dockerfile`. Production startup fails closed unless PostgreSQL, Supabase, Resend with a verified sender, HTTPS public URLs, explicit CORS, OpenRouter, and a non-local Redis service are configured. Compose waits for the migrate service. On other platforms run `python -m alembic upgrade head` once from the API image before starting replicas and keep PostgreSQL/Qdrant/Redis on private networks. Staging must use separate projects and credentials. Do not enable candidate media, AI evaluation, or monitoring until the remaining consent, retention, provider, and review controls in the security review are implemented.
 
+
+Compose passes POSTGRES_PASSWORD directly to PostgreSQL and to the API through PGPASSWORD. Use the raw password in POSTGRES_PASSWORD. If it contains a dollar sign or a hash, single-quote it in .env. Only encode passwords embedded in standalone DATABASE_URL values.
+
+## Interview deadlines and evaluation
+
+Candidates can begin with text only without device permissions. Voice input is optional after a device check. Retrying the final submission returns the original completed attempt without changing the completion time.
+
+Question clocks run in order, including while disconnected. Each question starts at interview start, the preceding submission or the preceding timeout. A timed-out answer remains blank and scores zero. The overall interview deadline still applies. Deploy the API and client together between interview sessions.
+
+Apply `python -m alembic upgrade head` before starting the updated API. Production evaluation defaults to disabled. Set `ENABLE_AI_EVALUATION=true` only after completing the safeguards above. A failed provider call releases its claim. After a worker crash, retry after five minutes. Evaluation sends up to ten answers per request with a 200,000-byte item budget. Retries reuse completed batches for the same model. If a worker stops before a batch is saved, that batch may run again.
+
+The frontend build requires VITE_API_URL, VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY. To run browser checks, use the mock build values in .github/workflows/ci.yml, run `npm run build`, `npx playwright install chromium` and `npm run test:browser` from frontend. For concurrency checks set TEST_POSTGRES_URL to a dedicated PostgreSQL database ending in _test with schema creation permission before running pytest.
+
+Qdrant is optional. Start it with `docker compose --profile retrieval up -d qdrant`.
+
+### Local verification
+
+Use an isolated PostgreSQL database ending in _test and a dedicated Redis instance. Set TEST_POSTGRES_URL (postgresql+psycopg scheme) and TEST_REDIS_URL before running `python -m pytest -s`. The tests create temporary schemas. The shared-IP test runs 200 candidate workflows with ten concurrent recruiter reads spread across the run. The provider test uses HTTP fixtures for Supabase, Resend and OpenRouter. No messages or paid requests leave the process.
+
+Production endpoints must use HTTPS. Only loopback addresses support HTTP for development. For PostgreSQL use postgresql:// or postgresql+psycopg:// with URL-encoded credentials. Apply migrations before starting the new API. By default the candidate IP budget is 3,000 requests per minute and each verified user gets 120 ordinary requests per minute. Configure CANDIDATE_IP_LIMIT_PER_MINUTE and RATE_LIMIT_PER_MINUTE to match measured traffic.
